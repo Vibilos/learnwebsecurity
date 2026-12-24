@@ -8,13 +8,18 @@ import {
 } from "../auth/passwords.ts";
 import {
   createPasswordResetToken,
-  findPasswordResetToken,
+  resetPasswordWithToken,
+  validatePasswordResetToken,
 } from "../auth/passwordResetTokens.ts";
 import {
   clearSessionCookie,
   setSessionCookie,
 } from "../auth/sessionCookies.ts";
-import { createSession, getCurrentSession } from "../auth/sessions.ts";
+import {
+  createSession,
+  getCurrentSession,
+  revokeSession,
+} from "../auth/sessions.ts";
 import { verifyAndConsumeTotpCode } from "../auth/totp.ts";
 import {
   abandonTotpLoginChallenge,
@@ -38,13 +43,11 @@ import {
   findUserById,
   getTotpSecret,
   normalizeEmail,
-  updateUserPassword,
 } from "../auth/users.ts";
 import {
   renderLoginPage,
   renderMfaRecoveryPage,
   renderPasswordResetCompletePage,
-  renderPasswordResetEmailNotFoundPage,
   renderPasswordResetForm,
   renderPasswordResetRequestConfirmationPage,
   renderPasswordResetRequestPage,
@@ -77,7 +80,7 @@ export function createAuthRouter(deps: Dependencies): Router {
     "That verification attempt is no longer valid. Log in again.";
 
   router.get("/login", (req, res) => {
-    const returnTo = String(req.query.returnTo ?? "/");
+    const returnTo = safeReturnTo(req.query.returnTo);
     const error =
       req.query.verification === "restart"
         ? VERIFICATION_RESTART_MESSAGE
@@ -192,7 +195,7 @@ export function createAuthRouter(deps: Dependencies): Router {
   router.post("/login", async (req, res) => {
     const email = normalizeEmail(String(req.body.email ?? ""));
     const password = String(req.body.password ?? "");
-    const returnTo = String(req.body.returnTo ?? "/");
+    const returnTo = safeReturnTo(req.body.returnTo);
     const user = findUserByEmail(db, email);
 
     if (!user || !(await verifyPassword(password, user.password_hash))) {
@@ -245,7 +248,7 @@ export function createAuthRouter(deps: Dependencies): Router {
   });
 
   router.post("/login/totp", (req, res) => {
-    const requestedReturnTo = String(req.body.returnTo ?? "/");
+    const requestedReturnTo = safeReturnTo(req.body.returnTo);
     const challengeToken = getTotpLoginChallengeToken(req.header("cookie"));
     const challenge = challengeToken
       ? findTotpLoginChallenge(db, challengeToken)
@@ -379,6 +382,10 @@ export function createAuthRouter(deps: Dependencies): Router {
   });
 
   router.post("/logout", (req, res) => {
+    const current = getCurrentSession(db, req.header("cookie"));
+    if (current) {
+      revokeSession(db, current.session.token);
+    }
     const challengeToken = getTotpLoginChallengeToken(req.header("cookie"));
     abandonTotpLoginChallenge(db, req.header("cookie"));
     clearSessionCookie(res);
@@ -402,7 +409,7 @@ export function createAuthRouter(deps: Dependencies): Router {
         success: false,
         failureReason: "email not found",
       });
-      res.type("html").send(renderPasswordResetEmailNotFoundPage());
+      res.type("html").send(renderPasswordResetRequestConfirmationPage());
       return;
     }
 
@@ -421,12 +428,12 @@ export function createAuthRouter(deps: Dependencies): Router {
     });
     res
       .type("html")
-      .send(renderPasswordResetRequestConfirmationPage(resetLink));
+      .send(renderPasswordResetRequestConfirmationPage());
   });
 
   router.get("/password-reset/:token", (req, res) => {
     const token = String(req.params.token ?? "");
-    const resetToken = findPasswordResetToken(db, token);
+    const resetToken = validatePasswordResetToken(db, token);
 
     if (!resetToken) {
       res
@@ -444,7 +451,7 @@ export function createAuthRouter(deps: Dependencies): Router {
   router.post("/password-reset/:token", async (req, res) => {
     const token = String(req.params.token ?? "");
     const password = String(req.body.password ?? "");
-    const resetToken = findPasswordResetToken(db, token);
+    const resetToken = validatePasswordResetToken(db, token);
 
     if (!resetToken) {
       res
@@ -492,7 +499,11 @@ export function createAuthRouter(deps: Dependencies): Router {
     }
 
     const passwordHash = await hashPassword(password);
-    const passwordResetSucceeded = true;
+    const passwordResetSucceeded = resetPasswordWithToken(
+      db,
+      token,
+      passwordHash,
+    );
     if (!passwordResetSucceeded) {
       res
         .status(404)
@@ -503,16 +514,15 @@ export function createAuthRouter(deps: Dependencies): Router {
       return;
     }
 
-    await updateUserPassword(db, user.id, passwordHash);
 
     res.type("html").send(renderPasswordResetCompletePage(user.email));
   });
 
   function verificationRestartLoginPath(returnTo: unknown = "/"): string {
     const params = new URLSearchParams({ verification: "restart" });
-    const returnPath = String(returnTo);
-    if (returnPath !== "/") {
-      params.set("returnTo", returnPath);
+    const safePath = safeReturnTo(returnTo);
+    if (safePath !== "/") {
+      params.set("returnTo", safePath);
     }
     return `/login?${params}`;
   }

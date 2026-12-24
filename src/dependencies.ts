@@ -1,12 +1,13 @@
-import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "./db/index.ts";
 import { loadOptionalKeyring, type Keyring } from "./storage/keyring.ts";
 
 export type Dependencies = {
+  pawPalApiKey: string;
   appOrigin: string;
   port: number;
+  trustedProxyHops: number;
   databasePath: string;
   acornFulfillmentDelayMs: number;
   maxRequestBodyBytes: number;
@@ -16,6 +17,23 @@ export type Dependencies = {
   keyring: Keyring | undefined;
   db: DatabaseSync;
 };
+
+function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function parseDownloadSigningKey(value: string): Buffer {
+  if (value.length !== 64 || /[^0-9a-f]/i.test(value)) {
+    throw new Error(
+      "DOWNLOAD_SIGNING_KEY must contain exactly 64 hexadecimal characters",
+    );
+  }
+  return Buffer.from(value, "hex");
+}
 
 function parseNonNegativeInteger(value: string, name: string): number {
   const parsed = Number(value);
@@ -43,14 +61,21 @@ export function initDependencies(
   }
 
   const values = {
+    pawPalApiKey: requireEnv(env, "PAWPAL_API_KEY"),
     appOrigin: new URL(env.APP_ORIGIN ?? "http://localhost:3000").origin,
     port,
+    trustedProxyHops: parseNonNegativeInteger(
+      env.TRUST_PROXY_HOPS ?? "0",
+      "TRUST_PROXY_HOPS",
+    ),
     databasePath: env.DATABASE_URL ?? join(cwd, "data", "bearly-secure.sqlite"),
     acornFulfillmentDelayMs,
     maxRequestBodyBytes: 32 * 1024,
     maxUploadBytes: 1024 * 1024,
     maxPublicProductResults: 50,
-    downloadSigningKey: randomBytes(32),
+    downloadSigningKey: parseDownloadSigningKey(
+      requireEnv(env, "DOWNLOAD_SIGNING_KEY"),
+    ),
     keyring: loadOptionalKeyring(env),
   };
 
